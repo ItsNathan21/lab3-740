@@ -245,6 +245,12 @@ def main(argv: list[str]) -> int:
     if (lab / f"{a.name}.c").is_file():
         return build_lab3(a.name, lab, push=a.push)
 
+    # A Lab 4 program that lives with its workload (workloads/<n>/<dir>/<name>.c,
+    # e.g. the camera pipeline's box filter, yolox_post) is built the same way.
+    hits = sorted((ROOT / "workloads").glob(f"*/*/{a.name}.c"))
+    if hits:
+        return build_lab3(a.name, hits[0].parent, push=a.push)
+
     d = ROOT / "kernels" / "custom" / a.name
     src = d / f"{a.name}.c"
     if src.exists() and not a.force:

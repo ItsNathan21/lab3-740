@@ -105,8 +105,7 @@ MODELS: dict[str, dict] = {
                       "macs": 1236e6, "kind": "decoder",
                       "note": "Llama-3.2-1B decode, 1.24B params, 6.00 GB DLC"},
     # Diffusion: three stages of one pipeline, built by scripts/export_diffusion.py.
-    # The stage boundary is a 64 KB latent -- cheap enough that a genuine
-    # multi-engine pipeline pays, which the LLM's 4.7 MB KV handoff never allowed.
+    # The stage boundary is a 64 KB latent.
     # Every denoising step has identical shapes, so no bucketing is needed.
     # Takes token EMBEDDINGS, not ids: the converter folds integer inputs away
     # (discovery 77), so the 77-row lookup happens on the host and the 12
@@ -119,8 +118,19 @@ MODELS: dict[str, dict] = {
                 "note": "distilled SD UNet, 323M params, ONCE PER DENOISING STEP"},
     "sd_vae_decoder": {"dir": "sd15", "dlc": "vae.dlc", "list": "l_vae.txt",
                        "macs": 1.3e12, "kind": "vae",
-                       "note": "VAE decoder, 49M params, once per image; the most "
-                               "engine-sensitive stage on this board (8x spread)"},
+                       "note": "VAE decoder, 49M params, once per image"},
+    # Camera pipeline: per-frame object detection, built by scripts/export_camera.py.
+    # Stage 3 (decode + NMS) is a CPU program, workloads/5_camera/box_filter, not a DLC.
+    # The camera frame is staged as float32: integer inputs are folded away (disc 77).
+    "cam_pre": {"dir": "cam", "dlc": "cam_pre.dlc", "list": "l_frame.txt",
+                "macs": 1.6e6, "kind": "image",
+                "note": "camera frame 640x480 -> resize + letterbox -> 416x416"},
+    "cam_det": {"dir": "cam", "dlc": "cam_det.dlc", "list": "l_det.txt",
+                "macs": 523e6, "kind": "detector",
+                "note": "YOLOX-nano, 0.9M params, 3549 candidate boxes per frame"},
+    "cam_frame": {"dir": "cam", "dlc": "cam_frame.dlc", "list": "l_frame.txt",
+                  "macs": 525e6, "kind": "detector",
+                  "note": "cam_pre + cam_det fused into one graph"},
 }
 # QNN backend library per engine. The DSP has a QNN backend too, but our device
 # only carries the CPU/GPU/HTP ones -- provisioning pushes those three.
@@ -128,7 +138,7 @@ _QNN_BACKEND = {"cpu": "libQnnCpu.so", "gpu": "libQnnGpu.so", "npu": "libQnnHtp.
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# CPU hardware counters (simpleperf / ARMv9 PMU on Oryon-2)
+# CPU hardware counters (simpleperf / ARMv9 PMU on 3rd-gen Oryon)
 # ─────────────────────────────────────────────────────────────────────────────
 #
 # Every event below was probed on this silicon against a
@@ -332,7 +342,7 @@ COUNTER_PRESETS: dict[str, list[str]] = {
                  "raw-l2d-cache-hwprf", "raw-stall-backend-mem"],
 }
 
-MAX_HW_COUNTERS = 12   # per core on Oryon-2; beyond this simpleperf multiplexes
+MAX_HW_COUNTERS = 12   # per core on 3rd-gen Oryon; beyond this simpleperf multiplexes
 
 
 def resolve_counters(spec) -> list[str]:
@@ -412,7 +422,7 @@ def list_counters() -> str:
     lines = [f"PRESETS ({len(COUNTER_PRESETS)}) - pass as counters='name', or --counters name", ""]
     for name, events in COUNTER_PRESETS.items():
         lines.append(f"  {name:<8} {len(events):>2} events: {', '.join(events)}")
-    lines += ["", f"EVENTS ({len(CPU_COUNTERS)} verified on SM8850P Oryon-2, "
+    lines += ["", f"EVENTS ({len(CPU_COUNTERS)} verified on SM8850P 3rd-gen Oryon, "
                   f"max {MAX_HW_COUNTERS} at once)", ""]
     for group, events in COUNTER_GROUPS.items():
         lines.append(f"  [{group}]")
@@ -434,7 +444,7 @@ def list_counters() -> str:
 class Backend(Enum):
     """The four engines. Iterating `Backend` gives all four, which is how the
     one-workload-everywhere comparisons are written."""
-    CPU = "cpu"   # Oryon-2, taskset affinity, wall_us
+    CPU = "cpu"   # 3rd-gen Oryon, taskset affinity, wall_us
     GPU = "gpu"   # Adreno 840, OpenCL, duration_ns
     DSP = "dsp"   # Hexagon cDSP v81, FastRPC + HVX, dsp_us
     NPU = "npu"   # Hexagon HTP / QNN, execute_us + finalize_us
@@ -926,9 +936,15 @@ def model(backend: Backend, name: str, **params) -> Task:
         raise ValueError(f"{backend} has no QNN backend on this device; "
                          f"use {sorted(_QNN_BACKEND)}")
     params = dict(params)
+    # core= pins qnn-net-run to those CPU cores (taskset), the same spec kernels
+    # take: an int, a list, "prime"/"gold"/"all", or a hex mask. Qualcomm's CPU
+    # runtime picks its own thread count, so this is the only single-core vs
+    # multi-core knob a network has. Omitted -> no taskset, exactly as before.
+    core = params.pop("core", None)
     t = Task("model", backend, params=params,
              name=params.pop("name", None) or f"model.{name}.{backend}")
     t.model = name
+    t.core = core
     return t
 
 
@@ -1535,11 +1551,29 @@ def _build_command_raw(task: Task, base: str) -> str:
         wdir = f"{MODEL_DIR}/{spec['dir']}"
         reps = int(task.params.get("reps", 1))
         out = task.params.get("output_dir") or f"run_{task.model}_{task.backend}"
+        pin = f"taskset {_affinity_mask(task.core)} " if task.core is not None else ""
+        # qnn-net-run settings.
+        #   keep_outputs=N  write only the first N inferences' outputs (default 1).
+        #                   qnn-net-run on its own writes EVERY inference's output
+        #                   tensors to storage, and that time lands inside the
+        #                   measurement (megabytes per inference for some models).
+        #                   keep_outputs="all" restores
+        #                   qnn-net-run's own behaviour. Result_0 is always written,
+        #                   so the first output can still be checked.
+        #   perf_profile=X  Qualcomm's power/performance setting: low_power_saver,
+        #                   power_saver, balanced, default, high_performance,
+        #                   sustained_high_performance, burst, ...
+        extra = ""
+        keep = task.params.get("keep_outputs", 1)
+        if keep not in (None, "all"):
+            extra += f" --keep_num_outputs {int(keep)}"
+        if task.params.get("perf_profile"):
+            extra += f" --perf_profile {task.params['perf_profile']}"
         return (f"cd {wdir} && rm -rf {out} && LD_LIBRARY_PATH={wdir} "
-                f"ADSP_LIBRARY_PATH={wdir} ./qnn-net-run "
+                f"ADSP_LIBRARY_PATH={wdir} {pin}./qnn-net-run "
                 f"--dlc_path {spec['dlc']} --backend {_QNN_BACKEND[str(task.backend)]} "
                 f"--input_list {spec['list']} --output_dir {out} "
-                f"--num_inferences {reps}")
+                f"--num_inferences {reps}{extra}")
 
     entry = task.entry
     binary = task.binary or entry.variants[task.resolved_variant]
@@ -1669,7 +1703,8 @@ class Profiler:
         with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
             return list(pool.map(self._run_one, tasks))
 
-    def time_model(self, backend: Backend, name: str, reps: int = 100) -> dict:
+    def time_model(self, backend: Backend, name: str, reps: int = 100,
+                   core=None, **opts) -> dict:
         """Per-inference time for a network, with graph preparation removed.
 
         Runs the model twice -- once and then reps+1 times -- and subtracts.
@@ -1680,8 +1715,9 @@ class Profiler:
 
         Returns per-inference ms, the prepare cost, and inferences/second.
         """
-        a = self._run_one(model(backend, name, reps=1))
-        b = self._run_one(model(backend, name, reps=reps + 1))
+        # opts: keep_outputs=, perf_profile= -- passed to qnn-net-run, see model().
+        a = self._run_one(model(backend, name, reps=1, core=core, **opts))
+        b = self._run_one(model(backend, name, reps=reps + 1, core=core, **opts))
         if not (a.ok and b.ok):
             return {"model": name, "backend": str(backend), "ok": False,
                     "error": (a.error or b.error or "dispatch failed")}
@@ -1908,6 +1944,30 @@ class Profiler:
         elif self._warned_hot and hottest < self.thermal_limit_c - 5.0:
             print(f"  cooled to {hottest:.0f} C.", file=sys.stderr, flush=True)
             self._warned_hot = False
+
+    def cool_down(self, below_c: float = 70.0, max_s: float = 240.0,
+                  poll_s: float = 5.0) -> float:
+        """Wait, silently, until the hottest zone is below `below_c`.
+
+        _check_thermal only WARNS; nothing ever paused, so a long sweep kept
+        climbing past the 98 C at which this board has dropped off USB (Lab 4
+        runs reached 101 C with a fan on). Call this BETWEEN measurements, never
+        inside one: a pause in the middle of a concurrent run would break the
+        overlap that run is measuring. Returns the seconds waited; the running
+        total is `self.cooled_s`. A no-op when thermal reading is off or the
+        board exposes no readable zone.
+        """
+        if not self.thermal:
+            return 0.0
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < max_s:
+            temps = self._thermal.read()
+            if not temps or max(temps.values()) < below_c:
+                break
+            time.sleep(poll_s)
+        waited = time.monotonic() - t0
+        self.cooled_s = getattr(self, "cooled_s", 0.0) + waited
+        return waited
 
     def run_dag(self, tasks: list[Task]) -> dict[str, Result]:
         """Named Tasks in dependency order; each level runs in parallel."""
